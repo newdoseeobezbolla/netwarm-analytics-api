@@ -1,0 +1,76 @@
+using Microsoft.AspNetCore.Mvc;
+using NetwarmAnalytics.API.Models;
+using NetwarmAnalytics.API.Services;
+
+namespace NetwarmAnalytics.API.Controllers;
+
+[Route("api/v1/netwarm")]
+[ApiController]
+public class NetwarmAnalyticsController : ControllerBase
+{
+    private readonly INetwarmRepository _repository;
+    private readonly IBalanceCalculator _calculator;
+
+    // Шаблон DI: внедрение зависимостей через конструктор (Constructor Injection)
+    public NetwarmAnalyticsController(
+        INetwarmRepository repository,
+        IBalanceCalculator calculator)
+    {
+        _repository = repository;
+        _calculator = calculator;
+    }
+
+    [HttpGet("contours")]
+    public async Task<ActionResult<IEnumerable<HeatingContour>>> GetContours()
+        => Ok(await _repository.GetAllContoursAsync());
+
+    [HttpGet("incidents")]
+    public async Task<ActionResult<IEnumerable<LeakIncident>>> GetIncidents()
+        => Ok(await _repository.GetAllIncidentsAsync());
+
+    [HttpGet("incidents/{id:long}", Name = "GetIncidentById")]
+    public async Task<ActionResult<LeakIncident>> GetIncidentById(long id)
+    {
+        var incident = await _repository.GetIncidentByIdAsync(id);
+        return incident is not null ? Ok(incident) : NotFound();
+    }
+
+    [HttpPost("balance/calculate")]
+    public async Task<ActionResult<BalanceCalculateResponse>> CalculateBalance(
+        [FromBody] BalanceCalculateRequest request)
+    {
+        if (request.SupplyVolumeM3 <= 0 || request.ReturnVolumeM3 < 0)
+            return BadRequest(new { message = "Некорректные значения объемов теплоносителя." });
+
+        var contour = await _repository.GetContourByIdAsync(request.ContourId);
+        if (contour is null)
+            return NotFound(new { message = $"Тепловой контур ID={request.ContourId} не найден." });
+
+        var threshold = request.CustomThresholdPct ?? contour.MaxImbalancePct;
+        var (imbalancePct, lossM3, isLeak) = _calculator.Evaluate(
+            request.SupplyVolumeM3, request.ReturnVolumeM3, threshold);
+
+        long? createdIncidentId = null;
+        if (isLeak)
+        {
+            var incident = new LeakIncident
+            {
+                ContourId = contour.Id,
+                AnomalyType = "LEAK_IMBALANCE",
+                ImbalancePct = imbalancePct,
+                EstimatedLossM3h = lossM3,
+                Status = "NEW"
+            };
+            await _repository.CreateIncidentAsync(incident);
+            await _repository.SaveChangesAsync();
+            createdIncidentId = incident.Id;
+        }
+
+        var response = new BalanceCalculateResponse(
+            contour.Id, imbalancePct, lossM3, isLeak, createdIncidentId);
+
+        return createdIncidentId.HasValue
+            ? CreatedAtRoute(nameof(GetIncidentById), new { id = createdIncidentId.Value }, response)
+            : Ok(response);
+    }
+}
